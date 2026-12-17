@@ -265,7 +265,8 @@ static int recv_bus_scratch_data(he_bus_connection_info_t *client,
 
 static int read_connected_client_data(he_bus_handle_t handle, he_bus_connection_info_t *client)
 {
-    (void)handle;
+    he_bus_conn_info_t *conn_info = get_bus_connection_object(handle);
+    server_listener_info_t *p_stream_info = &conn_info->server_info.broadcast;
     he_bus_stretch_buff_t bus_recv_data = { 0 };
 
     int status = recv_bus_scratch_data(client, &bus_recv_data);
@@ -281,8 +282,11 @@ static int read_connected_client_data(he_bus_handle_t handle, he_bus_connection_
     he_bus_conn_dbg_print("unix broadcast server total recv:%d client identity:%s\r\n",
         bus_recv_data.buff_len, client->identity);
     if (recv_data.msg_type == he_bus_inital_msg) {
+        /* get_client_broadcast_fd() reads the name from another thread */
+        pthread_mutex_lock(&p_stream_info->client_map_lock);
         memset(client->component_name, 0, sizeof(client->component_name));
         strncpy(client->component_name, recv_data.component_name, recv_data.component_name_len);
+        pthread_mutex_unlock(&p_stream_info->client_map_lock);
         he_bus_conn_info_print("unix client comp: identity:%s on stream id:%d\r\n",
             client->component_name, client->fd);
     } else if (recv_data.msg_type == he_bus_msg_request) {
@@ -324,12 +328,22 @@ static int read_connected_client_data_and_send_res(he_bus_handle_t handle,
     return HE_BUS_RETURN_OK;
 }
 
-int recv_connected_clients_data(he_bus_handle_t handle, hash_map_t *client_info_map, fd_set *fds)
+/*
+ * Only the broadcast server thread adds and removes clients, so a client
+ * stays valid while this thread handles its data without the lock. The
+ * lock covers the walk and the removal, which the unicast server thread
+ * must not see half done.
+ */
+static int recv_connected_clients_data(he_bus_handle_t handle, server_listener_info_t *p_stream_info,
+    fd_set *fds)
 {
+    hash_map_t *client_info_map = p_stream_info->connected_client_info_map;
     he_bus_connection_info_t *client = NULL;
 
     if (client_info_map != NULL) {
+        pthread_mutex_lock(&p_stream_info->client_map_lock);
         client = hash_map_get_first(client_info_map);
+        pthread_mutex_unlock(&p_stream_info->client_map_lock);
         while (client != NULL) {
             if (FD_ISSET(client->fd, fds)) {
                 int err = read_connected_client_data(handle, client);
@@ -339,9 +353,11 @@ int recv_connected_clients_data(he_bus_handle_t handle, hash_map_t *client_info_
 
                         char key[32] = { 0 };
                         snprintf(key, sizeof(key), "%d", client->fd);
+                        pthread_mutex_lock(&p_stream_info->client_map_lock);
                         client = hash_map_get_next(client_info_map, client);
                         he_bus_connection_info_t *temp_client = hash_map_remove(client_info_map,
                             key);
+                        pthread_mutex_unlock(&p_stream_info->client_map_lock);
                         if (temp_client != NULL) {
                             he_bus_free(temp_client);
                         }
@@ -349,8 +365,32 @@ int recv_connected_clients_data(he_bus_handle_t handle, hash_map_t *client_info_
                     }
                 }
             }
+            pthread_mutex_lock(&p_stream_info->client_map_lock);
             client = hash_map_get_next(client_info_map, client);
+            pthread_mutex_unlock(&p_stream_info->client_map_lock);
         }
+    }
+    return HE_BUS_RETURN_OK;
+}
+
+/*
+ * The broadcast server thread adds and removes the clients of the map, and
+ * the unicast server thread looks a client up in it
+ * (get_client_broadcast_fd()). Create the map and its lock before either
+ * thread starts.
+ */
+int ipc_unix_broadcast_server_init(he_bus_handle_t handle)
+{
+    CONN_VERIFY_NULL_WITH_RC(handle);
+
+    he_bus_conn_info_t *conn_info = get_bus_connection_object(handle);
+    server_listener_info_t *p_stream_info = &conn_info->server_info.broadcast;
+
+    pthread_mutex_init(&p_stream_info->client_map_lock, NULL);
+
+    p_stream_info->connected_client_info_map = hash_map_create();
+    if (p_stream_info->connected_client_info_map == NULL) {
+        return HE_BUS_RETURN_ERR;
     }
     return HE_BUS_RETURN_OK;
 }
@@ -374,8 +414,6 @@ void *ipc_unix_broadcast_server_start(void *arg)
         return NULL;
     }
 
-    p_stream_info->connected_client_info_map = hash_map_create();
-
     while (conn_info->server_info.is_running) {
         int ret;
         int max_fd;
@@ -392,7 +430,9 @@ void *ipc_unix_broadcast_server_start(void *arg)
         set_socket_fd(&read_fds, p_stream_info->listener_info.fd, &max_fd);
         set_socket_fd(&err_fds, p_stream_info->listener_info.fd, &max_fd);
 
+        pthread_mutex_lock(&p_stream_info->client_map_lock);
         set_client_socket_fd(p_stream_info->connected_client_info_map, &read_fds, &max_fd);
+        pthread_mutex_unlock(&p_stream_info->client_map_lock);
 
         ret = select(max_fd + 1, &read_fds, NULL, &err_fds, &timeout);
         if (ret == 0) {
@@ -405,18 +445,21 @@ void *ipc_unix_broadcast_server_start(void *arg)
         }
 
         if (FD_ISSET(p_stream_info->listener_info.fd, &read_fds)) {
+            pthread_mutex_lock(&p_stream_info->client_map_lock);
             bus_server_accept_client_connection(p_stream_info);
+            pthread_mutex_unlock(&p_stream_info->client_map_lock);
         }
 
-        ret = recv_connected_clients_data(handle, p_stream_info->connected_client_info_map,
-            &read_fds);
+        ret = recv_connected_clients_data(handle, p_stream_info, &read_fds);
         if (ret != HE_BUS_RETURN_OK) {
             continue;
         }
     }
     close(p_stream_info->listener_info.fd);
+    pthread_mutex_lock(&p_stream_info->client_map_lock);
     hash_map_destroy(p_stream_info->connected_client_info_map);
     p_stream_info->connected_client_info_map = NULL;
+    pthread_mutex_unlock(&p_stream_info->client_map_lock);
     return NULL;
 }
 
@@ -751,18 +794,21 @@ int get_client_broadcast_fd(he_bus_handle_t handle, char *comp_name, int *fd)
 
     he_bus_conn_info_print("%s:%d: finding stream id from comp name:%s\n", __func__, __LINE__,
         comp_name);
+    pthread_mutex_lock(&p_stream_info->client_map_lock);
     conn_info = hash_map_get_first(p_stream_info->connected_client_info_map);
     while (conn_info != NULL) {
         he_bus_conn_dbg_print("%s:%d: comp name:%s\n", __func__, __LINE__,
             conn_info->component_name);
         if (!strncmp(conn_info->component_name, comp_name, (strlen(comp_name) + 1))) {
             *fd = conn_info->fd;
+            pthread_mutex_unlock(&p_stream_info->client_map_lock);
             he_bus_conn_info_print("%s:%d: stream id:%d found for comp:%s\n", __func__, __LINE__,
                 *fd, comp_name);
             return HE_BUS_RETURN_OK;
         }
         conn_info = hash_map_get_next(p_stream_info->connected_client_info_map, conn_info);
     }
+    pthread_mutex_unlock(&p_stream_info->client_map_lock);
 
     return HE_BUS_RETURN_ERR;
 }

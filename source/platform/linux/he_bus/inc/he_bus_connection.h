@@ -27,6 +27,7 @@ extern "C" {
 #include "he_bus_common.h"
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,7 @@ typedef struct {
 typedef struct server_listener_info {
     he_bus_listener listener_info;
     hash_map_t *connected_client_info_map;
+    pthread_mutex_t client_map_lock;
 } server_listener_info_t;
 
 typedef struct he_bus_server_info {
@@ -81,6 +83,7 @@ typedef struct he_bus_conn_info {
 
 int send_data_to_endpoint(int fd, void *data, uint32_t data_len);
 int ipc_unix_client_send_data(he_bus_handle_t handle, unsigned char *data, unsigned int len);
+int ipc_unix_broadcast_server_init(he_bus_handle_t handle);
 void *ipc_unix_broadcast_server_start(void *arg);
 void *ipc_unix_unicast_server_start(void *arg);
 void *ipc_unix_broadcast_client_start(void *arg);

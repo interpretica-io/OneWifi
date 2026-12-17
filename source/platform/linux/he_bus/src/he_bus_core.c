@@ -142,6 +142,14 @@ he_bus_error_t he_bus_server_init(he_bus_handle_t *handle, char *component_name)
         }
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
+        if (ipc_unix_broadcast_server_init(*handle) != HE_BUS_RETURN_OK) {
+            he_bus_core_error_print(":%s broadcast server init error\n", __func__);
+            if(attrp != NULL) {
+                pthread_attr_destroy(attrp);
+            }
+            return he_bus_error_not_inttialized;
+        }
+
         if (pthread_create(&bus_mgr->bus_broadcast_server_tid, attrp,
                 ipc_unix_broadcast_server_start, *handle) != 0) {
             he_bus_core_error_print(":%s broadcast server thread create error\n", __func__);
